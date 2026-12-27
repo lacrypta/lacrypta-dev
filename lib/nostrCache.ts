@@ -227,10 +227,6 @@ async function rawFetchAllProjects(
     .sort((a, b) => b.eventCreatedAt - a.eventCreatedAt);
 }
 
-// ponytail: fixed grace window; a relay slower than this can still lose its
-// newer version. Wait for every EOSE instead if that ever matters more than SSR latency.
-const LOOKUP_GRACE_MS = 1000;
-
 /**
  * Targeted lookup of a single project by its NIP-78 `d` tag, straight from the
  * relays. The broad snapshot ({@link rawFetchAllProjects}) is one 6s scan for
@@ -241,10 +237,11 @@ const LOOKUP_GRACE_MS = 1000;
  * deterministic instead of dependent on the broad scan landing every event.
  *
  * Relays disagree: one may still hold an active version whose archive only
- * reached the others. So the first active event does not win — it opens a short
- * grace window ({@link LOOKUP_GRACE_MS}) for the other relays, and the newest version
- * *per author* decides, archives included. Per author because a `#d` is not
- * owner-exclusive: a stranger's archive must never hide someone else's project.
+ * reached the others. So no event wins on arrival — the lookup waits until
+ * every relay answered or failed (`oneose`), bounded by the hard timeout, and
+ * the newest version *per author* decides, archives included. Per author because
+ * a `#d` is not owner-exclusive: a stranger's archive must never hide someone
+ * else's project.
  */
 export async function rawFetchProjectByDTag(
   projectId: string,
@@ -271,14 +268,12 @@ export async function rawFetchProjectByDTag(
   const newestByAuthor = new Map<string, CachedNostrProject>();
 
   await new Promise<void>((resolve) => {
-    let graceTimer: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
     let closer: { close: () => void } | null = null;
     const finish = () => {
       if (settled) return;
       settled = true;
       clearTimeout(hardTimer);
-      clearTimeout(graceTimer);
       try {
         closer?.close();
       } catch {
@@ -302,10 +297,6 @@ export async function rawFetchProjectByDTag(
           const prev = newestByAuthor.get(parsed.author);
           if (!prev || parsed.eventCreatedAt > prev.eventCreatedAt) {
             newestByAuthor.set(parsed.author, parsed);
-          }
-          // An archive alone keeps waiting: it may be a stranger's.
-          if (parsed.status !== "archived") {
-            graceTimer ??= setTimeout(finish, LOOKUP_GRACE_MS);
           }
         },
         // Fires once every relay answered or failed: nothing left to wait for.
