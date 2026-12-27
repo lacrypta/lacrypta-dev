@@ -12,6 +12,9 @@ export const LACRYPTA_DEFAULT_RELAYS = [
   "wss://nos.lol",
   "wss://nostr-pub.wellorder.net",
   "wss://offchain.pub",
+  // Keeps old kind-30078 events; primal, nos.lol and offchain.pub prune them,
+  // so without it the community projects vanish whenever our own relays are down.
+  "wss://relay.nostr.net",
 ] as const;
 
 export const LACRYPTA_FAST_USER_RELAYS = [
