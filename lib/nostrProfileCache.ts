@@ -9,8 +9,14 @@
 
 import { cacheLife, cacheTag } from "next/cache";
 import { DEFAULT_RELAYS } from "./nostrRelayConfig";
-import { nostrProfileTag } from "./nostrCacheTags";
-import { UPSTASH_KEYS, UPSTASH_TTL, upstashReadThrough } from "./upstashCache";
+import { NOSTR_SOLDIERS_RANKING_TAG, nostrProfileTag } from "./nostrCacheTags";
+import {
+  UPSTASH_KEYS,
+  UPSTASH_TTL,
+  upstashGet,
+  upstashReadThrough,
+  upstashSet,
+} from "./upstashCache";
 
 export type CachedNostrProfile = {
   pubkey: string;
@@ -25,25 +31,53 @@ export type CachedNostrProfile = {
   eventCreatedAt: number;
 };
 
+export type CachedNostrProfiles = Record<string, CachedNostrProfile>;
+
 type IncomingEvent = {
+  pubkey: string;
   content: string;
   created_at: number;
 };
 
-async function rawFetchProfile(
-  pubkey: string,
+function parseProfileEvent(ev: IncomingEvent): CachedNostrProfile | null {
+  try {
+    const parsed = JSON.parse(ev.content) as Record<string, unknown>;
+    const str = (v: unknown) =>
+      typeof v === "string" && v.trim() ? v.trim() : undefined;
+    return {
+      pubkey: ev.pubkey,
+      name: str(parsed.name),
+      display_name:
+        str(parsed.display_name) ?? str(parsed.displayName),
+      picture: str(parsed.picture),
+      banner: str(parsed.banner),
+      about: str(parsed.about),
+      nip05: str(parsed.nip05),
+      lud16: str(parsed.lud16),
+      website: str(parsed.website),
+      eventCreatedAt: ev.created_at,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Newest kind:0 per pubkey, in a single relay subscription. */
+async function rawFetchProfiles(
+  pubkeys: string[],
   timeoutMs = 3500,
-): Promise<CachedNostrProfile | null> {
+): Promise<CachedNostrProfiles> {
   const { SimplePool } = await import("nostr-tools/pool");
   const pool = new SimplePool();
-  let latest: IncomingEvent | null = null;
+  const latest = new Map<string, IncomingEvent>();
 
   const closer = pool.subscribe(
     DEFAULT_RELAYS,
-    { kinds: [0], authors: [pubkey] },
+    { kinds: [0], authors: pubkeys },
     {
       onevent(ev: IncomingEvent) {
-        if (!latest || ev.created_at > latest.created_at) latest = ev;
+        const prev = latest.get(ev.pubkey);
+        if (!prev || ev.created_at > prev.created_at) latest.set(ev.pubkey, ev);
       },
       oneose() {
         /* timeout-driven */
@@ -63,28 +97,12 @@ async function rawFetchProfile(
     /* noop */
   }
 
-  if (!latest) return null;
-  const ev = latest as IncomingEvent;
-  try {
-    const parsed = JSON.parse(ev.content) as Record<string, unknown>;
-    const str = (v: unknown) =>
-      typeof v === "string" && v.trim() ? v.trim() : undefined;
-    return {
-      pubkey,
-      name: str(parsed.name),
-      display_name:
-        str(parsed.display_name) ?? str(parsed.displayName),
-      picture: str(parsed.picture),
-      banner: str(parsed.banner),
-      about: str(parsed.about),
-      nip05: str(parsed.nip05),
-      lud16: str(parsed.lud16),
-      website: str(parsed.website),
-      eventCreatedAt: ev.created_at,
-    };
-  } catch {
-    return null;
+  const profiles: CachedNostrProfiles = {};
+  for (const ev of latest.values()) {
+    const profile = parseProfileEvent(ev);
+    if (profile) profiles[ev.pubkey] = profile;
   }
+  return profiles;
 }
 
 export async function getCachedNostrProfile(
@@ -98,10 +116,61 @@ export async function getCachedNostrProfile(
     UPSTASH_TTL.profile,
     async () => {
       try {
-        return await rawFetchProfile(pubkey);
+        return (await rawFetchProfiles([pubkey]))[pubkey] ?? null;
       } catch {
         return null;
       }
     },
   );
+}
+
+type StoredSoldierProfiles = { fetchedAt: number; profiles: CachedNostrProfiles };
+
+/** Two warm-cron periods, so readers only scan when the cron isn't running. */
+const SOLDIER_PROFILES_FRESH_MS = 10 * 60 * 1000;
+
+/**
+ * Rescan the soldiers' kind:0 profiles and write them through to Upstash.
+ * Merged over the last stored copy, newest event wins: a relay timeout must not
+ * drop a profile we already had and flip the soldier back to old data.
+ */
+export async function refreshSoldierProfiles(
+  pubkeys: string[],
+): Promise<CachedNostrProfiles> {
+  if (pubkeys.length === 0) return {};
+  const [stored, fresh] = await Promise.all([
+    upstashGet<StoredSoldierProfiles>(UPSTASH_KEYS.soldierProfiles),
+    rawFetchProfiles(pubkeys).catch((): CachedNostrProfiles => ({})),
+  ]);
+  const profiles: CachedNostrProfiles = { ...stored?.profiles };
+  for (const [pubkey, profile] of Object.entries(fresh)) {
+    const prev = profiles[pubkey];
+    if (!prev || profile.eventCreatedAt >= prev.eventCreatedAt) {
+      profiles[pubkey] = profile;
+    }
+  }
+  if (Object.keys(profiles).length > 0) {
+    await upstashSet(
+      UPSTASH_KEYS.soldierProfiles,
+      { fetchedAt: Date.now(), profiles },
+      UPSTASH_TTL.durable,
+    );
+  }
+  return profiles;
+}
+
+/** Profiles of every soldier with a pubkey. Pass `pubkeys` sorted (cache key). */
+export async function getCachedSoldierProfiles(
+  pubkeys: string[],
+): Promise<CachedNostrProfiles> {
+  "use cache";
+  cacheLife("nostr");
+  cacheTag(NOSTR_SOLDIERS_RANKING_TAG);
+  const stored = await upstashGet<StoredSoldierProfiles>(
+    UPSTASH_KEYS.soldierProfiles,
+  );
+  if (stored && Date.now() - stored.fetchedAt < SOLDIER_PROFILES_FRESH_MS) {
+    return stored.profiles;
+  }
+  return refreshSoldierProfiles(pubkeys);
 }

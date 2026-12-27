@@ -32,6 +32,7 @@ import { DEFAULT_RELAYS } from "./nostrRelayConfig";
 export const UPSTASH_KEYS = {
   submissionsSnapshot: "nostr:snapshot:v1",
   soldiersRanking: "nostr:ranking:v1",
+  soldierProfiles: "nostr:soldier-profiles:v1",
   projectById: (projectId: string) => `nostr:project:${projectId}:v1`,
   /**
    * Durable per-project copy for *registered* projects. Unlike `projectById`

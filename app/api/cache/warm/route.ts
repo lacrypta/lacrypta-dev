@@ -1,5 +1,7 @@
 import { type NextRequest, NextResponse } from "next/server";
 import { getFreshNostrSubmissionsSnapshot } from "@/lib/nostrCache";
+import { refreshSoldierProfiles } from "@/lib/nostrProfileCache";
+import { getSoldierRoster, soldierPubkeys } from "@/lib/soldiers";
 import {
   isUpstashEnabled,
   UPSTASH_KEYS,
@@ -83,6 +85,11 @@ export async function GET(req: NextRequest) {
     }
   }
 
+  // Keep soldiers' names/avatars in step with their Nostr profiles.
+  const soldierProfiles = await refreshSoldierProfiles(
+    soldierPubkeys(await getSoldierRoster()),
+  );
+
   // Keep the edge redirect map (id/old-slug → canonical slug) fresh so
   // middleware 308s legacy `/projects/<id>` URLs even without a registration.
   await refreshProjectRedirectMap();
@@ -96,6 +103,7 @@ export async function GET(req: NextRequest) {
     warmed: snapshot.projects.length > 0,
     projects: snapshot.projects.length,
     durableWrites,
+    soldierProfiles: Object.keys(soldierProfiles).length,
     registrySyncAttempted: true,
     generatedAt: snapshot.generatedAt,
     elapsedMs: Date.now() - startedAt,

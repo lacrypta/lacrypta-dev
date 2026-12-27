@@ -30,7 +30,7 @@ function upstashKeysForTag(tag: string): string[] {
     return [UPSTASH_KEYS.submissionsSnapshot];
   }
   if (tag === NOSTR_SOLDIERS_RANKING_TAG) {
-    return [UPSTASH_KEYS.soldiersRanking];
+    return [UPSTASH_KEYS.soldiersRanking, UPSTASH_KEYS.soldierProfiles];
   }
   if (tag.startsWith(PROJECT_TAG_PREFIX)) {
     const id = tag.slice(PROJECT_TAG_PREFIX.length);
