@@ -13,8 +13,11 @@ import { NOSTR_SOLDIERS_RANKING_TAG, nostrProfileTag } from "./nostrCacheTags";
 import {
   UPSTASH_KEYS,
   UPSTASH_TTL,
+  upstashAcquireLock,
   upstashGet,
+  upstashGetOrThrow,
   upstashReadThrough,
+  upstashReleaseLock,
   upstashSet,
 } from "./upstashCache";
 
@@ -130,33 +133,50 @@ type StoredSoldierProfiles = { fetchedAt: number; profiles: CachedNostrProfiles 
 const SOLDIER_PROFILES_FRESH_MS = 10 * 60 * 1000;
 
 /**
- * Rescan the soldiers' kind:0 profiles and write them through to Upstash.
- * Merged over the last stored copy, newest event wins: a relay timeout must not
- * drop a profile we already had and flip the soldier back to old data.
+ * Merge a scan over the stored copy, newest event wins, and write it back: a
+ * relay timeout must not drop a profile we already had and flip the soldier
+ * back to old data. The lock covers read → write so an overlapping refresh
+ * can't undo a newer profile; without it (or if the read fails) nothing is
+ * written and the next refresh catches up.
  */
+export async function storeSoldierProfiles(
+  fresh: CachedNostrProfiles,
+): Promise<CachedNostrProfiles> {
+  const locked = await upstashAcquireLock(UPSTASH_KEYS.soldierProfilesLock, 30);
+  try {
+    const stored = await upstashGetOrThrow<StoredSoldierProfiles>(
+      UPSTASH_KEYS.soldierProfiles,
+    );
+    const profiles: CachedNostrProfiles = { ...stored?.profiles };
+    for (const [pubkey, profile] of Object.entries(fresh)) {
+      const prev = profiles[pubkey];
+      if (!prev || profile.eventCreatedAt >= prev.eventCreatedAt) {
+        profiles[pubkey] = profile;
+      }
+    }
+    if (locked && Object.keys(profiles).length > 0) {
+      await upstashSet(
+        UPSTASH_KEYS.soldierProfiles,
+        { fetchedAt: Date.now(), profiles },
+        UPSTASH_TTL.durable,
+      );
+    }
+    return profiles;
+  } catch {
+    return fresh;
+  } finally {
+    if (locked) await upstashReleaseLock(UPSTASH_KEYS.soldierProfilesLock);
+  }
+}
+
+/** Rescan the soldiers' kind:0 profiles and write them through to Upstash. */
 export async function refreshSoldierProfiles(
   pubkeys: string[],
 ): Promise<CachedNostrProfiles> {
   if (pubkeys.length === 0) return {};
-  const [stored, fresh] = await Promise.all([
-    upstashGet<StoredSoldierProfiles>(UPSTASH_KEYS.soldierProfiles),
-    rawFetchProfiles(pubkeys).catch((): CachedNostrProfiles => ({})),
-  ]);
-  const profiles: CachedNostrProfiles = { ...stored?.profiles };
-  for (const [pubkey, profile] of Object.entries(fresh)) {
-    const prev = profiles[pubkey];
-    if (!prev || profile.eventCreatedAt >= prev.eventCreatedAt) {
-      profiles[pubkey] = profile;
-    }
-  }
-  if (Object.keys(profiles).length > 0) {
-    await upstashSet(
-      UPSTASH_KEYS.soldierProfiles,
-      { fetchedAt: Date.now(), profiles },
-      UPSTASH_TTL.durable,
-    );
-  }
-  return profiles;
+  return storeSoldierProfiles(
+    await rawFetchProfiles(pubkeys).catch((): CachedNostrProfiles => ({})),
+  );
 }
 
 /** Profiles of every soldier with a pubkey. Pass `pubkeys` sorted (cache key). */

@@ -33,6 +33,7 @@ export const UPSTASH_KEYS = {
   submissionsSnapshot: "nostr:snapshot:v1",
   soldiersRanking: "nostr:ranking:v1",
   soldierProfiles: "nostr:soldier-profiles:v1",
+  soldierProfilesLock: "nostr:soldier-profiles:lock",
   projectById: (projectId: string) => `nostr:project:${projectId}:v1`,
   /**
    * Durable per-project copy for *registered* projects. Unlike `projectById`
@@ -233,17 +234,25 @@ export async function upstashReadThrough<T>(
  * Best-effort: any error (or unconfigured cache) reads as a miss.
  */
 export async function upstashGet<T>(key: string): Promise<T | null> {
-  const redis = getRedis();
-  if (!redis) return null;
   try {
-    const hit = await withDeadline(
-      redis.get<T>(namespacedKey(key)),
-      READ_TIMEOUT_MS,
-    );
-    return hit ?? null;
+    return await upstashGetOrThrow<T>(key);
   } catch {
     return null;
   }
+}
+
+/**
+ * Like {@link upstashGet} but a failed read throws, so a read-modify-write can
+ * tell "nothing stored" from "couldn't read it" and not overwrite the latter.
+ */
+export async function upstashGetOrThrow<T>(key: string): Promise<T | null> {
+  const redis = getRedis();
+  if (!redis) return null;
+  const hit = await withDeadline(
+    redis.get<T>(namespacedKey(key)),
+    READ_TIMEOUT_MS,
+  );
+  return hit ?? null;
 }
 
 /**

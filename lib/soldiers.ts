@@ -372,13 +372,6 @@ function mergeKnownAliases(map: Map<string, Soldier>) {
     const members = [
       ...new Set(group.map((key) => map.get(key)).filter(Boolean)),
     ] as Soldier[];
-    // The group already states who owns the pubkey — set it even when no
-    // project carries it, or the soldier can't load their Nostr profile.
-    const knownPubkey = group.find((key) => key.startsWith("pk:"))?.slice(3);
-    if (knownPubkey && members[0] && !members.some((s) => s.pubkey)) {
-      members[0].pubkey = knownPubkey;
-      canonicalizeNostrSoldier(members[0]);
-    }
     if (members.length <= 1) {
       const only = members[0];
       if (only?.hasNostr) canonicalizeNostrSoldier(only);
@@ -402,6 +395,27 @@ function mergeKnownAliases(map: Map<string, Soldier>) {
     for (const key of group) map.set(key, primary);
     indexAliases(primary, map);
   }
+}
+
+/**
+ * The alias table already states who owns a pubkey — set it even when no
+ * project carries it, or the soldier can't load their Nostr profile. Also run
+ * over published snapshots, which may predate the table entry; scores are kept.
+ */
+export function withKnownPubkeys(soldiers: Soldier[]): Soldier[] {
+  const taken = new Set(soldiers.map((s) => s.pubkey?.toLowerCase()));
+  return soldiers.map((s) => {
+    if (s.pubkey) return s;
+    const keys = new Map<string, Soldier>();
+    indexAliases(s, keys);
+    const pubkey = SOLDIER_ALIAS_GROUPS.find((g) => g.some((k) => keys.has(k)))
+      ?.find((k) => k.startsWith("pk:"))
+      ?.slice(3);
+    if (!pubkey || taken.has(pubkey)) return s;
+    taken.add(pubkey);
+    const id = `pk:${pubkey}`;
+    return { ...s, pubkey, id, slug: toSlug(id) };
+  });
 }
 
 function curatedHackathonId(p: (typeof PROJECTS)[number]): string | null {
@@ -713,7 +727,7 @@ export function computeRanking(
 
   // Deduplicate — alias indexing means the same Soldier instance can be
   // reachable from multiple keys (gh / pk / nip05).
-  const unique = [...new Set(map.values())];
+  const unique = withKnownPubkeys([...new Set(map.values())]);
 
   // ── Dedupe & score ────────────────────────────────────────────────────
   // A soldier on a curated team whose project gets re-published on Nostr
@@ -768,7 +782,7 @@ export async function getSoldierRoster(): Promise<Soldier[]> {
   // Normalize slugs on read: snapshots published before the npub migration
   // carry legacy `pk-<hex>` slugs that would leak into rendered links.
   if (!hasNewer) {
-    return snapshot.soldiers.map((s) => ({
+    return withKnownPubkeys(snapshot.soldiers).map((s) => ({
       ...s,
       slug: publicSoldierSlug(s.slug),
     }));

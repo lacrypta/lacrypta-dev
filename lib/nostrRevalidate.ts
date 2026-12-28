@@ -30,7 +30,9 @@ function upstashKeysForTag(tag: string): string[] {
     return [UPSTASH_KEYS.submissionsSnapshot];
   }
   if (tag === NOSTR_SOLDIERS_RANKING_TAG) {
-    return [UPSTASH_KEYS.soldiersRanking, UPSTASH_KEYS.soldierProfiles];
+    // Not `soldierProfiles`: a new ranking doesn't change anyone's kind:0, and
+    // that copy is what keeps names/avatars alive through a relay timeout.
+    return [UPSTASH_KEYS.soldiersRanking];
   }
   if (tag.startsWith(PROJECT_TAG_PREFIX)) {
     const id = tag.slice(PROJECT_TAG_PREFIX.length);

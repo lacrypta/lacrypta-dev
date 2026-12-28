@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { computeRanking, withNostrProfile } from "../lib/soldiers";
+import { storeSoldierProfiles } from "../lib/nostrProfileCache";
+import {
+  computeRanking,
+  withKnownPubkeys,
+  withNostrProfile,
+} from "../lib/soldiers";
 
 // node --import tsx --test tests/soldierProfiles.test.ts
 
@@ -27,4 +32,68 @@ test("Nostr profile wins, roster fills the gaps", () => {
   assert.deepEqual([s.name, s.picture, s.nip05], ["Nuevo", "new.png", "a@b"]);
   assert.equal(s.score, base.score);
   assert.equal(withNostrProfile(base, undefined), base);
+});
+
+test("a published snapshot from before the alias entry gets the pubkey", () => {
+  const current = roster.find((x) => x.github === "soyezequiel")!;
+  const old = {
+    ...current,
+    pubkey: undefined,
+    id: "gh:soyezequiel",
+    slug: "gh-soyezequiel",
+    score: 99,
+  };
+  const [s] = withKnownPubkeys([old]);
+  assert.deepEqual([s!.pubkey, s!.slug, s!.score], [current.pubkey, current.slug, 99]);
+  // Never hand one pubkey to two soldiers.
+  assert.equal(withKnownPubkeys([current, old])[1], old);
+});
+
+test("a stored profile survives failed reads and overlapping older scans", async () => {
+  process.env.UPSTASH_REDIS_REST_URL = "https://redis.test";
+  process.env.UPSTASH_REDIS_REST_TOKEN = "test";
+  delete process.env.UPSTASH_CACHE_DISABLED;
+  const db = new Map<string, string>();
+  let failReads = false;
+  const run = ([cmd, key, value, ...opts]: string[]) => {
+    if (cmd!.toLowerCase() === "get") {
+      if (failReads) return { error: "boom" };
+      return { result: db.get(key!) ?? null };
+    }
+    if (cmd!.toLowerCase() === "del") return { result: Number(db.delete(key!)) };
+    if (opts.some((o) => String(o).toLowerCase() === "nx") && db.has(key!))
+      return { result: null };
+    db.set(key!, value!);
+    return { result: "OK" };
+  };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body));
+    return Response.json(Array.isArray(body[0]) ? body.map(run) : run(body));
+  };
+  const at = (pubkey: string, eventCreatedAt: number) => ({
+    [pubkey]: { pubkey, eventCreatedAt },
+  });
+  const stored = () =>
+    JSON.parse([...db].find(([k]) => k.endsWith("soldier-profiles:v1"))![1])
+      .profiles;
+  try {
+    await storeSoldierProfiles({ ...at("a", 10), ...at("b", 10) });
+
+    await Promise.all([
+      storeSoldierProfiles(at("a", 30)),
+      storeSoldierProfiles(at("a", 20)),
+    ]);
+    assert.equal(stored().a.eventCreatedAt, 30);
+    await storeSoldierProfiles(at("a", 20));
+    assert.equal(stored().a.eventCreatedAt, 30);
+
+    failReads = true;
+    await storeSoldierProfiles(at("a", 40));
+    failReads = false;
+    assert.deepEqual(Object.keys(stored()).sort(), ["a", "b"]);
+    assert.ok(![...db.keys()].some((k) => k.endsWith(":lock")));
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
