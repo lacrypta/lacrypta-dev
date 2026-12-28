@@ -108,6 +108,23 @@ async function rawFetchProfiles(
   return profiles;
 }
 
+/**
+ * Newest of the scanned profile and the last one stored. Finding nothing never
+ * clears what we had: relays time out and prune old events.
+ */
+export async function keepLastProfile(
+  pubkey: string,
+  fresh: CachedNostrProfile | undefined,
+): Promise<CachedNostrProfile | null> {
+  const key = UPSTASH_KEYS.profileLast(pubkey);
+  const last = await upstashGet<CachedNostrProfile>(key);
+  if (!fresh || (last && last.eventCreatedAt > fresh.eventCreatedAt)) {
+    return last;
+  }
+  await upstashSet(key, fresh, UPSTASH_TTL.profileLast);
+  return fresh;
+}
+
 export async function getCachedNostrProfile(
   pubkey: string,
 ): Promise<CachedNostrProfile | null> {
@@ -118,11 +135,10 @@ export async function getCachedNostrProfile(
     UPSTASH_KEYS.profile(pubkey),
     UPSTASH_TTL.profile,
     async () => {
-      try {
-        return (await rawFetchProfiles([pubkey]))[pubkey] ?? null;
-      } catch {
-        return null;
-      }
+      const found = await rawFetchProfiles([pubkey]).catch(
+        (): CachedNostrProfiles => ({}),
+      );
+      return keepLastProfile(pubkey, found[pubkey]);
     },
   );
 }
@@ -196,5 +212,7 @@ export async function getCachedSoldierProfiles(
   if (stored && Date.now() - stored.fetchedAt < SOLDIER_PROFILES_FRESH_MS) {
     return stored.profiles;
   }
-  return refreshSoldierProfiles(pubkeys);
+  // Spread over what we just read: if Redis fails mid-refresh the result is only
+  // what this scan found.
+  return { ...stored?.profiles, ...(await refreshSoldierProfiles(pubkeys)) };
 }

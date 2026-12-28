@@ -45,6 +45,8 @@ function upstashKeysForTag(tag: string): string[] {
     return [UPSTASH_KEYS.projectById(id), UPSTASH_KEYS.projectDurable(id)];
   }
   if (tag.startsWith(PROFILE_TAG_PREFIX)) {
+    // `profileLast` stays: the next read rescans, and only falls back to it if
+    // the relays return nothing.
     return [UPSTASH_KEYS.profile(tag.slice(PROFILE_TAG_PREFIX.length))];
   }
   return [];

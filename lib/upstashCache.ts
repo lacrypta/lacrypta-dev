@@ -45,6 +45,8 @@ export const UPSTASH_KEYS = {
    */
   projectDurable: (projectId: string) => `nostr:project-durable:${projectId}:v1`,
   profile: (pubkey: string) => `nostr:profile:${pubkey}:v1`,
+  /** Last profile we ever saw — served when a rescan finds nothing. */
+  profileLast: (pubkey: string) => `nostr:profile-last:${pubkey}:v1`,
 } as const;
 
 /**
@@ -59,6 +61,11 @@ export const UPSTASH_TTL = {
   lookup: 30,
   /** `days` profiles. */
   profile: 60 * 60 * 24,
+  /**
+   * Renewed on every successful scan. Not `durable`: `/api/nostr/profiles` is
+   * unauthenticated, so anyone can create these keys for arbitrary pubkeys.
+   */
+  profileLast: 60 * 60 * 24 * 30,
   ranking: 60 * 60 * 24,
   /**
    * Durable per-project copy: a year. Registrations are rare and each entry is

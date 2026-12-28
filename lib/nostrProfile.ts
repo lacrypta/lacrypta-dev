@@ -26,9 +26,8 @@ export type CachedProfile = {
 };
 
 const CACHE_PREFIX = "labs:profile:";
-// Serve from cache up to 24h even if stale
-const HARD_TTL_MS = 24 * 60 * 60 * 1000;
-// Consider entries older than 30 min as stale and refresh in the background
+// Consider entries older than 30 min as stale and refresh in the background.
+// They never expire: if the refresh finds nothing, the old copy is kept.
 const STALE_MS = 30 * 60 * 1000;
 const EVENT = "labs:profile:changed";
 
@@ -39,9 +38,7 @@ export function getCachedProfile(pubkey: string): CachedProfile | null {
   try {
     const raw = window.localStorage.getItem(CACHE_PREFIX + pubkey);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as CachedProfile;
-    if (Date.now() - parsed.fetchedAt > HARD_TTL_MS) return null;
-    return parsed;
+    return JSON.parse(raw) as CachedProfile;
   } catch {
     return null;
   }

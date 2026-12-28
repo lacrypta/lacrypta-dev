@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { storeSoldierProfiles } from "../lib/nostrProfileCache";
+import { keepLastProfile, storeSoldierProfiles } from "../lib/nostrProfileCache";
 import {
   computeRanking,
   withKnownPubkeys,
@@ -102,6 +102,18 @@ test("a stored profile survives failed reads and overlapping older scans", async
     assert.equal(merged.a!.eventCreatedAt, 50);
     assert.equal(stored().a.eventCreatedAt, 30);
     assert.ok(![...db.keys()].some((k) => k.endsWith(":lock")));
+
+    // A scan that finds nobody clears nothing.
+    assert.deepEqual(Object.keys(await storeSoldierProfiles({})).sort(), ["a", "b"]);
+    assert.deepEqual(Object.keys(stored()).sort(), ["a", "b"]);
+
+    // Same for a single profile, and an older event doesn't replace it.
+    const p = (eventCreatedAt: number) => ({ pubkey: "c", eventCreatedAt });
+    assert.equal(await keepLastProfile("c", undefined), null);
+    assert.deepEqual(await keepLastProfile("c", p(10)), p(10));
+    assert.deepEqual(await keepLastProfile("c", undefined), p(10));
+    assert.deepEqual(await keepLastProfile("c", p(5)), p(10));
+    assert.deepEqual(await keepLastProfile("c", p(20)), p(20));
   } finally {
     globalThis.fetch = realFetch;
   }
