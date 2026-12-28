@@ -7,13 +7,11 @@ import { GithubIcon } from "@/components/BrandIcons";
 import { hackathonSlugForId } from "@/lib/hackathons";
 import { curatedProjectHref, projectHref } from "@/lib/projectLinks";
 import { HACKATHON_LABELS } from "@/lib/projects";
-import { getCachedProfile, type NostrProfile } from "@/lib/nostrProfile";
 import { cn } from "@/lib/cn";
 import type { Soldier } from "@/lib/soldiers";
 import { InlineFollowButton } from "./SoldiersFollows";
 
-function avatarSrc(s: Soldier, profilePicture?: string): string | null {
-  if (profilePicture) return profilePicture;
+function avatarSrc(s: Soldier): string | null {
   if (s.picture) return s.picture;
   if (s.github) return `https://github.com/${s.github}.png?size=160`;
   return null;
@@ -41,18 +39,13 @@ function isPlaceholderName(name: string): boolean {
   return false;
 }
 
-function displayNameFor(s: Soldier, profile?: NostrProfile | null): string {
-  if (!isPlaceholderName(s.name)) return s.name;
-  return profile?.display_name || profile?.name || s.name;
-}
-
 /**
  * Higher = more complete. Soldiers missing an avatar and/or a real name sort
  * toward the end of the grid. 3 = name + avatar, 0 = neither.
  */
-function completenessScore(s: Soldier, profile?: NostrProfile | null): number {
-  const hasName = !isPlaceholderName(displayNameFor(s, profile));
-  const hasAvatar = !!(profile?.picture || s.picture || s.github);
+function completenessScore(s: Soldier): number {
+  const hasName = !isPlaceholderName(s.name);
+  const hasAvatar = !!(s.picture || s.github);
   return (hasName ? 2 : 0) + (hasAvatar ? 1 : 0);
 }
 
@@ -73,82 +66,20 @@ function isHexPubkey(pubkey?: string): pubkey is string {
   return !!pubkey && /^[0-9a-f]{64}$/i.test(pubkey);
 }
 
-/** Load Nostr profiles for the whole grid (one batched request + cache). */
-function useGridProfiles(soldiers: Soldier[]) {
-  const [profiles, setProfiles] = useState<Record<string, NostrProfile>>({});
-
-  const pubkeys = useMemo(
-    () => soldiers.map((s) => s.pubkey).filter(isHexPubkey),
-    [soldiers],
-  );
-
-  useEffect(() => {
-    if (pubkeys.length === 0) return;
-
-    // 1. Hydrate instantly from any locally-cached profiles.
-    const seeded: Record<string, NostrProfile> = {};
-    for (const pk of pubkeys) {
-      const cached = getCachedProfile(pk);
-      if (cached) seeded[pk] = cached.profile;
-    }
-    if (Object.keys(seeded).length) {
-      setProfiles((prev) => ({ ...seeded, ...prev }));
-    }
-
-    // 2. Fetch the rest from the server batch endpoint (chunked at 50).
-    let cancelled = false;
-    (async () => {
-      for (let i = 0; i < pubkeys.length; i += 50) {
-        const chunk = pubkeys.slice(i, i + 50);
-        try {
-          const res = await fetch(
-            `/api/nostr/profiles?pubkeys=${chunk.join(",")}`,
-            { cache: "no-store" },
-          );
-          if (!res.ok) continue;
-          const data = (await res.json()) as {
-            profiles?: Record<string, NostrProfile | null>;
-          };
-          if (cancelled) return;
-          const incoming = data.profiles ?? {};
-          setProfiles((prev) => {
-            const next = { ...prev };
-            for (const pk of chunk) {
-              const p = incoming[pk];
-              if (p) next[pk] = p;
-            }
-            return next;
-          });
-        } catch {
-          /* ignore — keep whatever we already have */
-        }
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [pubkeys]);
-
-  return profiles;
-}
-
 export default function SoldiersGrid({ soldiers }: { soldiers: Soldier[] }) {
-  const profiles = useGridProfiles(soldiers);
-
   // Stable sort: complete profiles first, incomplete (missing avatar/name)
   // pushed to the end. Ties keep the original (server-provided) order.
   const ordered = useMemo(() => {
     return soldiers
       .map((s, index) => ({ s, index }))
       .sort((a, b) => {
-        const ca = completenessScore(a.s, profiles[a.s.pubkey ?? ""]);
-        const cb = completenessScore(b.s, profiles[b.s.pubkey ?? ""]);
+        const ca = completenessScore(a.s);
+        const cb = completenessScore(b.s);
         if (ca !== cb) return cb - ca;
         return a.index - b.index;
       })
       .map((x) => x.s);
-  }, [soldiers, profiles]);
+  }, [soldiers]);
 
   if (soldiers.length === 0) {
     return (
@@ -161,11 +92,7 @@ export default function SoldiersGrid({ soldiers }: { soldiers: Soldier[] }) {
   return (
     <ul className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4 sm:gap-5">
       {ordered.map((s) => (
-        <SoldierCard
-          key={s.id}
-          soldier={s}
-          profile={profiles[s.pubkey ?? ""]}
-        />
+        <SoldierCard key={s.id} soldier={s} />
       ))}
     </ul>
   );
@@ -234,17 +161,11 @@ function useTilt<T extends HTMLElement>() {
   return { ref, onMouseMove, onMouseEnter, onMouseLeave };
 }
 
-function SoldierCard({
-  soldier,
-  profile,
-}: {
-  soldier: Soldier;
-  profile?: NostrProfile | null;
-}) {
+function SoldierCard({ soldier }: { soldier: Soldier }) {
   const tilt = useTilt<HTMLLIElement>();
-  const src = avatarSrc(soldier, profile?.picture);
-  const banner = profile?.banner;
-  const name = displayNameFor(soldier, profile);
+  const src = avatarSrc(soldier);
+  const banner = soldier.banner;
+  const name = soldier.name;
   const hackathons = uniqHackathons(soldier);
 
   return (

@@ -8,6 +8,7 @@
  */
 
 import { cacheLife, cacheTag } from "next/cache";
+import { decode } from "nostr-tools/nip19";
 import { PROJECTS, type TeamMember } from "./projects";
 import { allProjects } from "./hackathons";
 import {
@@ -24,6 +25,10 @@ import {
   NOSTR_PROJECTS_TAG,
 } from "./nostrCacheTags";
 import { getCachedSoldiersRankingSnapshot } from "./nostrSoldiersCache";
+import {
+  getCachedSoldierProfiles,
+  type CachedNostrProfile,
+} from "./nostrProfileCache";
 import reportsData from "@/data/hackathons/reports.json";
 
 type ReportEntry = {
@@ -150,6 +155,8 @@ export type Soldier = {
   pubkey?: string;
   nip05?: string;
   picture?: string;
+  /** From the live kind:0 profile; never part of the published ranking. */
+  banner?: string;
   hasNostr: boolean;
   roles: string[];
   projects: SoldierProjectRef[];
@@ -388,6 +395,27 @@ function mergeKnownAliases(map: Map<string, Soldier>) {
     for (const key of group) map.set(key, primary);
     indexAliases(primary, map);
   }
+}
+
+/**
+ * The alias table already states who owns a pubkey — set it even when no
+ * project carries it, or the soldier can't load their Nostr profile. Also run
+ * over published snapshots, which may predate the table entry; scores are kept.
+ */
+export function withKnownPubkeys(soldiers: Soldier[]): Soldier[] {
+  const taken = new Set(soldiers.map((s) => s.pubkey?.toLowerCase()));
+  return soldiers.map((s) => {
+    if (s.pubkey) return s;
+    const keys = new Map<string, Soldier>();
+    indexAliases(s, keys);
+    const pubkey = SOLDIER_ALIAS_GROUPS.find((g) => g.some((k) => keys.has(k)))
+      ?.find((k) => k.startsWith("pk:"))
+      ?.slice(3);
+    if (!pubkey || taken.has(pubkey)) return s;
+    taken.add(pubkey);
+    const id = `pk:${pubkey}`;
+    return { ...s, pubkey, id, slug: toSlug(id) };
+  });
 }
 
 function curatedHackathonId(p: (typeof PROJECTS)[number]): string | null {
@@ -699,7 +727,7 @@ export function computeRanking(
 
   // Deduplicate — alias indexing means the same Soldier instance can be
   // reachable from multiple keys (gh / pk / nip05).
-  const unique = [...new Set(map.values())];
+  const unique = withKnownPubkeys([...new Set(map.values())]);
 
   // ── Dedupe & score ────────────────────────────────────────────────────
   // A soldier on a curated team whose project gets re-published on Nostr
@@ -736,8 +764,13 @@ async function buildSoldiers(): Promise<Soldier[]> {
  * (server-cached Nostr event); if community submissions arrived *after* the
  * snapshot, recomputes live so newer projects are merged on top. Falls back to
  * a live build before the first snapshot is ever published.
+ *
+ * Names here come from project data, not from the soldier's own profile. Match
+ * people by name/nip05 against THIS list (prize recipients, slug aliases): the
+ * values `getSoldiers` overlays are self-declared, so anyone could rename
+ * themselves into somebody else's match.
  */
-async function getSoldiersForDisplay(): Promise<Soldier[]> {
+export async function getSoldierRoster(): Promise<Soldier[]> {
   const snapshot = await getCachedSoldiersRankingSnapshot();
   if (!snapshot) return buildSoldiers();
 
@@ -749,7 +782,7 @@ async function getSoldiersForDisplay(): Promise<Soldier[]> {
   // Normalize slugs on read: snapshots published before the npub migration
   // carry legacy `pk-<hex>` slugs that would leak into rendered links.
   if (!hasNewer) {
-    return snapshot.soldiers.map((s) => ({
+    return withKnownPubkeys(snapshot.soldiers).map((s) => ({
       ...s,
       slug: publicSoldierSlug(s.slug),
     }));
@@ -759,18 +792,61 @@ async function getSoldiersForDisplay(): Promise<Soldier[]> {
   return computeRanking(liveNostr);
 }
 
-export async function getSoldiers(): Promise<Soldier[]> {
-  return getSoldiersForDisplay();
+/** Sorted, deduped pubkeys — the stable key for the batched profile cache. */
+export function soldierPubkeys(soldiers: Soldier[]): string[] {
+  return [
+    ...new Set(
+      soldiers
+        .map((s) => s.pubkey?.toLowerCase())
+        .filter((pk): pk is string => !!pk && /^[0-9a-f]{64}$/.test(pk)),
+    ),
+  ].sort();
 }
 
-export async function getSoldierBySlug(slug: string): Promise<Soldier | null> {
-  const all = await getSoldiers();
+/** The soldier's own Nostr profile wins; roster data only fills the gaps. */
+export function withNostrProfile(
+  s: Soldier,
+  profile: CachedNostrProfile | undefined,
+): Soldier {
+  if (!profile) return s;
+  return {
+    ...s,
+    name: profile.display_name ?? profile.name ?? s.name,
+    picture: profile.picture ?? s.picture,
+    banner: profile.banner,
+    nip05: profile.nip05 ?? s.nip05,
+  };
+}
+
+/** Roster for display: soldiers with a pubkey show their live Nostr profile. */
+export async function getSoldiers(): Promise<Soldier[]> {
+  const roster = await getSoldierRoster();
+  const profiles = await getCachedSoldierProfiles(soldierPubkeys(roster));
+  return roster
+    .map((s) => withNostrProfile(s, profiles[s.pubkey?.toLowerCase() ?? ""]))
+    .sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
+    );
+}
+
+/** One soldier plus their full Nostr profile (bio, lud16, website…). */
+export async function getSoldierBySlug(
+  slug: string,
+): Promise<{ soldier: Soldier; profile: CachedNostrProfile | null } | null> {
+  const roster = await getSoldierRoster();
+  const found = findSoldierBySlug(roster, slug);
+  if (!found) return null;
+  const profiles = await getCachedSoldierProfiles(soldierPubkeys(roster));
+  const profile = profiles[found.pubkey?.toLowerCase() ?? ""];
+  return { soldier: withNostrProfile(found, profile), profile: profile ?? null };
+}
+
+function findSoldierBySlug(all: Soldier[], slug: string): Soldier | null {
   const lc = safeDecodeSlug(slug).toLowerCase();
 
   // npub params resolve by decoded pubkey so any bech32 spelling works.
   if (lc.startsWith("npub1")) {
     try {
-      const { decode } = await import("nostr-tools/nip19");
       const decoded = decode(lc);
       if (decoded.type === "npub") {
         const pubkey = decoded.data as string;

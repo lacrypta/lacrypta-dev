@@ -32,6 +32,7 @@ import { DEFAULT_RELAYS } from "./nostrRelayConfig";
 export const UPSTASH_KEYS = {
   submissionsSnapshot: "nostr:snapshot:v1",
   soldiersRanking: "nostr:ranking:v1",
+  soldierProfiles: "nostr:soldier-profiles:v1",
   projectById: (projectId: string) => `nostr:project:${projectId}:v1`,
   /**
    * Durable per-project copy for *registered* projects. Unlike `projectById`
@@ -43,6 +44,8 @@ export const UPSTASH_KEYS = {
    */
   projectDurable: (projectId: string) => `nostr:project-durable:${projectId}:v1`,
   profile: (pubkey: string) => `nostr:profile:${pubkey}:v1`,
+  /** Last profile we ever saw — served when a rescan finds nothing. */
+  profileLast: (pubkey: string) => `nostr:profile-last:${pubkey}:v1`,
 } as const;
 
 /**
@@ -57,6 +60,11 @@ export const UPSTASH_TTL = {
   lookup: 30,
   /** `days` profiles. */
   profile: 60 * 60 * 24,
+  /**
+   * Renewed on every successful scan. Not `durable`: `/api/nostr/profiles` is
+   * unauthenticated, so anyone can create these keys for arbitrary pubkeys.
+   */
+  profileLast: 60 * 60 * 24 * 30,
   ranking: 60 * 60 * 24,
   /**
    * Durable per-project copy: a year. Registrations are rare and each entry is
@@ -309,4 +317,23 @@ export async function upstashDelete(...keys: string[]): Promise<void> {
   } catch {
     /* best-effort */
   }
+}
+
+/**
+ * Run a Lua script atomically against one key. For read-modify-write that must
+ * not lose a race: a call that outlives the deadline still lands later, but as a
+ * whole, against whatever is stored by then. Throws on failure; `null` when
+ * unconfigured.
+ */
+export async function upstashEval<T>(
+  script: string,
+  key: string,
+  args: string[],
+): Promise<T | null> {
+  const redis = getRedis();
+  if (!redis) return null;
+  return withDeadline(
+    redis.eval<string[], T>(script, [namespacedKey(key)], args),
+    WRITE_TIMEOUT_MS,
+  );
 }

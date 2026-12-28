@@ -38,7 +38,7 @@ import {
   type HackathonSubmission,
   type Sponsor,
 } from "@/lib/hackathons";
-import { getSoldiers, type Soldier } from "@/lib/soldiers";
+import { getSoldierRoster, type Soldier } from "@/lib/soldiers";
 import { cn } from "@/lib/cn";
 import { breadcrumbLd, eventLd, jsonLdScript } from "@/lib/jsonld";
 import { SITE_URL } from "@/lib/siteUrl";
@@ -505,7 +505,7 @@ export default async function HackathonPage({
     status === "closed" &&
     awards.some((award) => !primaryProjectPubkey(award.project));
   const prizeSoldierRecipients = needsSoldierRecipientLookup
-    ? soldierRecipientLookup(await getSoldiers().catch(() => []))
+    ? soldierRecipientLookup(await getSoldierRoster().catch(() => []))
     : new Map<string, { pubkey: string; name?: string; nip05?: string }>();
 
   return (

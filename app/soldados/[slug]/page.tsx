@@ -26,7 +26,6 @@ import {
   type Soldier,
   type SoldierProjectRef,
 } from "@/lib/soldiers";
-import { getCachedNostrProfile } from "@/lib/nostrProfileCache";
 import { breadcrumbLd, jsonLdScript, personLd } from "@/lib/jsonld";
 import { SITE_URL } from "@/lib/siteUrl";
 import { cn } from "@/lib/cn";
@@ -49,7 +48,7 @@ export async function generateMetadata({
   params: Promise<RouteParams>;
 }): Promise<Metadata> {
   const { slug } = await params;
-  const s = await getSoldierBySlug(slug);
+  const s = (await getSoldierBySlug(slug))?.soldier;
   if (!s) return { title: "Soldado", robots: { index: false } };
   const title = `${s.name} — Soldados`;
   const description = `Builder de La Crypta · ${s.projects.length} proyecto(s) · score ${s.score}.`;
@@ -64,8 +63,7 @@ export async function generateMetadata({
   };
 }
 
-function avatarSrc(s: Soldier, profilePicture?: string): string | null {
-  if (profilePicture) return profilePicture;
+function avatarSrc(s: Soldier): string | null {
   if (s.picture) return s.picture;
   if (s.github) return `https://github.com/${s.github}.png?size=320`;
   return null;
@@ -110,8 +108,10 @@ export default async function SoldierProfilePage({
   params: Promise<RouteParams>;
 }) {
   const { slug } = await params;
-  const soldier = await getSoldierBySlug(slug);
-  if (!soldier) notFound();
+  const found = await getSoldierBySlug(slug);
+  if (!found) notFound();
+  // Name, avatar, banner and nip05 on `soldier` already come from Nostr.
+  const { soldier, profile } = found;
 
   // Legacy/alias URLs (pk-<hex>, gh-…, name-…) consolidate onto the
   // canonical slug — npub for pubkey-linked soldiers.
@@ -125,23 +125,17 @@ export default async function SoldierProfilePage({
     permanentRedirect(`/soldados/${encodeURIComponent(soldier.slug)}`);
   }
 
-  // Live Nostr profile (kind 0) for richer data when we know a pubkey.
-  const profile = soldier.pubkey
-    ? await getCachedNostrProfile(soldier.pubkey)
-    : null;
-
   // Registry slugs for project links — shares the cached relay round-trip
   // with the project pages, no extra fetch.
   const registry = await getProjectRegistryState();
 
-  const displayName =
-    profile?.display_name || profile?.name || soldier.name;
-  const banner = profile?.banner;
-  const avatar = avatarSrc(soldier, profile?.picture);
+  const displayName = soldier.name;
+  const banner = soldier.banner;
+  const avatar = avatarSrc(soldier);
   const npub = safeNpub(soldier.pubkey);
   const lud16 = profile?.lud16;
   const website = profile?.website;
-  const nip05 = profile?.nip05 ?? soldier.nip05;
+  const nip05 = soldier.nip05;
   const about = profile?.about;
 
   const hackathons = new Set<string>();

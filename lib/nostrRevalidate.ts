@@ -30,6 +30,8 @@ function upstashKeysForTag(tag: string): string[] {
     return [UPSTASH_KEYS.submissionsSnapshot];
   }
   if (tag === NOSTR_SOLDIERS_RANKING_TAG) {
+    // Not `soldierProfiles`: a new ranking doesn't change anyone's kind:0, and
+    // that copy is what keeps names/avatars alive through a relay timeout.
     return [UPSTASH_KEYS.soldiersRanking];
   }
   if (tag.startsWith(PROJECT_TAG_PREFIX)) {
@@ -43,6 +45,8 @@ function upstashKeysForTag(tag: string): string[] {
     return [UPSTASH_KEYS.projectById(id), UPSTASH_KEYS.projectDurable(id)];
   }
   if (tag.startsWith(PROFILE_TAG_PREFIX)) {
+    // `profileLast` stays: the next read rescans, and only falls back to it if
+    // the relays return nothing.
     return [UPSTASH_KEYS.profile(tag.slice(PROFILE_TAG_PREFIX.length))];
   }
   return [];

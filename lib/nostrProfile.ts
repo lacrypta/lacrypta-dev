@@ -26,9 +26,8 @@ export type CachedProfile = {
 };
 
 const CACHE_PREFIX = "labs:profile:";
-// Serve from cache up to 24h even if stale
-const HARD_TTL_MS = 24 * 60 * 60 * 1000;
-// Consider entries older than 30 min as stale and refresh in the background
+// Consider entries older than 30 min as stale and refresh in the background.
+// They never expire: if the refresh finds nothing, the old copy is kept.
 const STALE_MS = 30 * 60 * 1000;
 const EVENT = "labs:profile:changed";
 
@@ -39,16 +38,24 @@ export function getCachedProfile(pubkey: string): CachedProfile | null {
   try {
     const raw = window.localStorage.getItem(CACHE_PREFIX + pubkey);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as CachedProfile;
-    if (Date.now() - parsed.fetchedAt > HARD_TTL_MS) return null;
-    return parsed;
+    return JSON.parse(raw) as CachedProfile;
   } catch {
     return null;
   }
 }
 
-function setCachedProfile(cached: CachedProfile) {
-  if (typeof window === "undefined") return;
+/**
+ * Store a fetched profile and return the one to show. An older event (the server
+ * copy can lag a day behind a profile just published here) never replaces a
+ * newer one; it only counts as a refresh.
+ */
+export function setCachedProfile(fetched: CachedProfile): CachedProfile {
+  if (typeof window === "undefined") return fetched;
+  const existing = getCachedProfile(fetched.pubkey);
+  const cached =
+    existing && existing.eventCreatedAt > fetched.eventCreatedAt
+      ? { ...existing, fetchedAt: fetched.fetchedAt }
+      : fetched;
   try {
     window.localStorage.setItem(
       CACHE_PREFIX + cached.pubkey,
@@ -60,6 +67,7 @@ function setCachedProfile(cached: CachedProfile) {
   } catch {
     /* quota */
   }
+  return cached;
 }
 
 export async function fetchNostrProfile(
@@ -111,8 +119,7 @@ export async function fetchNostrProfile(
       eventCreatedAt: latest.created_at,
       relaysUsed: relays,
     };
-    setCachedProfile(cached);
-    return cached;
+    return setCachedProfile(cached);
   } catch {
     return null;
   }
@@ -156,8 +163,7 @@ async function fetchCachedNostrProfileFromServer(
     eventCreatedAt: profile.eventCreatedAt,
     relaysUsed: DEFAULT_PROFILE_RELAYS,
   };
-  setCachedProfile(cached);
-  return cached;
+  return setCachedProfile(cached);
 }
 
 /* ─────────────────────────── publish (kind:0) ─────────────────────────── */
