@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { connect } from "node:net";
 import test from "node:test";
 import { keepLastProfile, storeSoldierProfiles } from "../lib/nostrProfileCache";
 import {
@@ -6,6 +7,7 @@ import {
   withKnownPubkeys,
   withNostrProfile,
 } from "../lib/soldiers";
+import { UPSTASH_KEYS } from "../lib/upstashCache";
 
 // node --import tsx --test tests/soldierProfiles.test.ts
 
@@ -49,66 +51,121 @@ test("a published snapshot from before the alias entry gets the pubkey", () => {
   assert.equal(withKnownPubkeys([current, old])[1], old);
 });
 
-test("a stored profile survives failed reads and overlapping older scans", async () => {
+/** One command against a real Redis. Only the reply types used here. */
+function redisCommand(port: number, args: string[]): Promise<string | null> {
+  return new Promise((resolve, reject) => {
+    const socket = connect(port, "127.0.0.1");
+    let buf = Buffer.alloc(0);
+    const done = (value: string | null) => {
+      socket.destroy();
+      resolve(value);
+    };
+    socket.on("error", reject);
+    socket.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      const eol = buf.indexOf("\r\n");
+      if (eol < 0) return;
+      const head = buf.toString("utf8", 1, eol);
+      if (buf[0] === 45 /* - */) {
+        socket.destroy();
+        reject(new Error(head));
+      } else if (buf[0] !== 36 /* $ */) done(head);
+      else if (head === "-1") done(null);
+      else if (buf.length >= eol + 4 + Number(head))
+        done(buf.toString("utf8", eol + 2, eol + 2 + Number(head)));
+    });
+    socket.write(
+      `*${args.length}\r\n` +
+        args.map((a) => `$${Buffer.byteLength(a)}\r\n${a}\r\n`).join(""),
+    );
+  });
+}
+
+// The merge is a Lua script, so it needs a real (disposable) Redis:
+//   docker run --rm -d -p 127.0.0.1:6399:6379 redis:7-alpine
+//   TEST_REDIS_PORT=6399 node --import tsx --test tests/soldierProfiles.test.ts
+const redisPort = Number(process.env.TEST_REDIS_PORT);
+
+test("stored profiles only ever move forward", { skip: !redisPort }, async () => {
   process.env.UPSTASH_REDIS_REST_URL = "https://redis.test";
   process.env.UPSTASH_REDIS_REST_TOKEN = "test";
   delete process.env.UPSTASH_CACHE_DISABLED;
-  const db = new Map<string, string>();
-  let failReads = false;
-  let failLocks = false;
-  const run = ([cmd, key, value, ...opts]: string[]) => {
-    if (cmd!.toLowerCase() === "get") {
-      if (failReads) return { error: "boom" };
-      return { result: db.get(key!) ?? null };
+  let fail = false;
+  let hold: ((release: () => void) => void) | null = null;
+  const run = async (command: unknown[]) => {
+    if (fail) return { error: "boom" };
+    try {
+      return { result: await redisCommand(redisPort, command.map(String)) };
+    } catch (e) {
+      return { error: String(e) };
     }
-    if (cmd!.toLowerCase() === "del") return { result: Number(db.delete(key!)) };
-    if (failLocks && key!.endsWith(":lock")) return { error: "boom" };
-    if (opts.some((o) => String(o).toLowerCase() === "nx") && db.has(key!))
-      return { result: null };
-    db.set(key!, value!);
-    return { result: "OK" };
   };
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (_url, init) => {
+    if (hold) {
+      const inFlight = hold;
+      hold = null;
+      await new Promise<void>(inFlight);
+    }
     const body = JSON.parse(String(init?.body));
-    return Response.json(Array.isArray(body[0]) ? body.map(run) : run(body));
+    return Response.json(
+      Array.isArray(body[0]) ? await Promise.all(body.map(run)) : await run(body),
+    );
   };
-  const at = (pubkey: string, eventCreatedAt: number) => ({
-    [pubkey]: { pubkey, eventCreatedAt },
+  const at = (pubkey: string, eventCreatedAt: number, name = "Ñandú ⚡") => ({
+    [pubkey]: { pubkey, name, picture: "https://x.test/a.png", eventCreatedAt },
   });
-  const stored = () =>
-    JSON.parse([...db].find(([k]) => k.endsWith("soldier-profiles:v1"))![1])
-      .profiles;
+  const key = `lacrypta:prod:${UPSTASH_KEYS.soldierProfiles}`;
+  const stored = async () =>
+    JSON.parse((await redisCommand(redisPort, ["GET", key]))!);
   try {
-    await storeSoldierProfiles({ ...at("a", 10), ...at("b", 10) });
-
-    await Promise.all([
-      storeSoldierProfiles(at("a", 30)),
-      storeSoldierProfiles(at("a", 20)),
+    await redisCommand(redisPort, ["DEL", key]);
+    await redisCommand(redisPort, [
+      "DEL",
+      `lacrypta:prod:${UPSTASH_KEYS.profileLast("c")}`,
     ]);
-    assert.equal(stored().a.eventCreatedAt, 30);
-    await storeSoldierProfiles(at("a", 20));
-    assert.equal(stored().a.eventCreatedAt, 30);
 
-    failReads = true;
-    await storeSoldierProfiles(at("a", 40));
-    failReads = false;
-    assert.deepEqual(Object.keys(stored()).sort(), ["a", "b"]);
+    // Nothing found and nothing stored: stores nothing.
+    assert.deepEqual(await storeSoldierProfiles({}), {});
+    assert.equal(await redisCommand(redisPort, ["GET", key]), null);
 
-    // Lock request fails, profile reads and writes still work: don't write.
-    failLocks = true;
-    const merged = await storeSoldierProfiles(at("a", 50));
-    failLocks = false;
-    assert.equal(merged.a!.eventCreatedAt, 50);
-    assert.equal(stored().a.eventCreatedAt, 30);
-    assert.ok(![...db.keys()].some((k) => k.endsWith(":lock")));
+    // Values round-trip untouched, with a TTL.
+    const first = { ...at("a", 10), ...at("b", 10) };
+    assert.deepEqual(await storeSoldierProfiles(first), first);
+    assert.deepEqual((await stored()).profiles, first);
+    assert.ok(Math.abs(Date.now() - (await stored()).fetchedAt) < 60_000);
+    assert.ok(Number(await redisCommand(redisPort, ["TTL", key])) > 31_000_000);
 
-    // A scan that finds nobody clears nothing.
+    // An older write that lands after a newer one doesn't undo it.
+    // Wait until the first is in flight, or the client batches both together.
+    let delayed!: Promise<Awaited<ReturnType<typeof storeSoldierProfiles>>>;
+    const release = await new Promise<() => void>((inFlight) => {
+      hold = inFlight;
+      delayed = storeSoldierProfiles(at("a", 20));
+    });
+    await storeSoldierProfiles(at("a", 30));
+    assert.equal((await stored()).profiles.a.eventCreatedAt, 30);
+    release();
+    assert.equal((await delayed).a!.eventCreatedAt, 30);
+    assert.equal((await stored()).profiles.a.eventCreatedAt, 30);
+
+    // Many at once, any order: the newest wins and nobody is dropped.
+    await Promise.all(
+      [35, 50, 41, 38, 47].map((t) => storeSoldierProfiles(at("a", t))),
+    );
+    assert.equal((await stored()).profiles.a.eventCreatedAt, 50);
+    assert.deepEqual((await stored()).profiles.b, first.b);
+
+    // A scan that finds nobody clears nothing; neither does a Redis failure.
     assert.deepEqual(Object.keys(await storeSoldierProfiles({})).sort(), ["a", "b"]);
-    assert.deepEqual(Object.keys(stored()).sort(), ["a", "b"]);
+    fail = true;
+    assert.deepEqual(await storeSoldierProfiles(at("a", 60)), at("a", 60));
+    fail = false;
+    assert.equal((await stored()).profiles.a.eventCreatedAt, 50);
+    assert.deepEqual((await stored()).profiles.b, first.b);
 
-    // Same for a single profile, and an older event doesn't replace it.
-    const p = (eventCreatedAt: number) => ({ pubkey: "c", eventCreatedAt });
+    // Same for a single profile.
+    const p = (t: number) => at("c", t).c!;
     assert.equal(await keepLastProfile("c", undefined), null);
     assert.deepEqual(await keepLastProfile("c", p(10)), p(10));
     assert.deepEqual(await keepLastProfile("c", undefined), p(10));

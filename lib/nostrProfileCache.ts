@@ -13,12 +13,9 @@ import { NOSTR_SOLDIERS_RANKING_TAG, nostrProfileTag } from "./nostrCacheTags";
 import {
   UPSTASH_KEYS,
   UPSTASH_TTL,
-  upstashAcquireLock,
+  upstashEval,
   upstashGet,
-  upstashGetOrThrow,
   upstashReadThrough,
-  upstashReleaseLock,
-  upstashSet,
 } from "./upstashCache";
 
 export type CachedNostrProfile = {
@@ -108,21 +105,54 @@ async function rawFetchProfiles(
   return profiles;
 }
 
+type StoredProfiles = { fetchedAt: number; profiles: CachedNostrProfiles };
+
+/** ARGV: scanned profiles (JSON), now (ms), TTL (s). Returns the merged map. */
+const MERGE_NEWEST_LUA = `
+local stored = redis.call('GET', KEYS[1])
+local profiles = stored and cjson.decode(stored).profiles or {}
+for pubkey, profile in pairs(cjson.decode(ARGV[1])) do
+  local prev = profiles[pubkey]
+  if not prev or profile.eventCreatedAt >= prev.eventCreatedAt then
+    profiles[pubkey] = profile
+  end
+end
+if next(profiles) then
+  local value = cjson.encode({ fetchedAt = tonumber(ARGV[2]), profiles = profiles })
+  redis.call('SET', KEYS[1], value, 'EX', ARGV[3])
+end
+return cjson.encode(profiles)
+`;
+
 /**
- * Newest of the scanned profile and the last one stored. Finding nothing never
- * clears what we had: relays time out and prune old events.
+ * Merge a scan over the stored copy, newest event wins. Finding nothing never
+ * clears what we had: relays time out and prune old events. Runs inside Redis so
+ * overlapping or delayed refreshes can't undo a newer profile.
  */
+async function mergeStoredProfiles(
+  key: string,
+  fresh: CachedNostrProfiles,
+  ttlSeconds: number,
+): Promise<CachedNostrProfiles> {
+  const merged = await upstashEval<CachedNostrProfiles>(MERGE_NEWEST_LUA, key, [
+    JSON.stringify(fresh),
+    String(Date.now()),
+    String(ttlSeconds),
+  ]).catch(() => null);
+  return merged ?? fresh;
+}
+
+/** The scanned profile, or the last one we ever saw if the scan missed it. */
 export async function keepLastProfile(
   pubkey: string,
   fresh: CachedNostrProfile | undefined,
 ): Promise<CachedNostrProfile | null> {
   const key = UPSTASH_KEYS.profileLast(pubkey);
-  const last = await upstashGet<CachedNostrProfile>(key);
-  if (!fresh || (last && last.eventCreatedAt > fresh.eventCreatedAt)) {
-    return last;
-  }
-  await upstashSet(key, fresh, UPSTASH_TTL.profileLast);
-  return fresh;
+  // Plain read on a miss: only finding the profile renews its TTL.
+  const profiles = fresh
+    ? await mergeStoredProfiles(key, { [pubkey]: fresh }, UPSTASH_TTL.profileLast)
+    : (await upstashGet<StoredProfiles>(key))?.profiles;
+  return profiles?.[pubkey] ?? null;
 }
 
 export async function getCachedNostrProfile(
@@ -143,50 +173,17 @@ export async function getCachedNostrProfile(
   );
 }
 
-type StoredSoldierProfiles = { fetchedAt: number; profiles: CachedNostrProfiles };
-
 /** Two warm-cron periods, so readers only scan when the cron isn't running. */
 const SOLDIER_PROFILES_FRESH_MS = 10 * 60 * 1000;
 
-/**
- * Merge a scan over the stored copy, newest event wins, and write it back: a
- * relay timeout must not drop a profile we already had and flip the soldier
- * back to old data. The lock covers read → write so an overlapping refresh
- * can't undo a newer profile; without it (or if the read fails) nothing is
- * written and the next refresh catches up.
- */
-export async function storeSoldierProfiles(
+export function storeSoldierProfiles(
   fresh: CachedNostrProfiles,
 ): Promise<CachedNostrProfiles> {
-  const locked = await upstashAcquireLock(
-    UPSTASH_KEYS.soldierProfilesLock,
-    30,
-    false,
+  return mergeStoredProfiles(
+    UPSTASH_KEYS.soldierProfiles,
+    fresh,
+    UPSTASH_TTL.durable,
   );
-  try {
-    const stored = await upstashGetOrThrow<StoredSoldierProfiles>(
-      UPSTASH_KEYS.soldierProfiles,
-    );
-    const profiles: CachedNostrProfiles = { ...stored?.profiles };
-    for (const [pubkey, profile] of Object.entries(fresh)) {
-      const prev = profiles[pubkey];
-      if (!prev || profile.eventCreatedAt >= prev.eventCreatedAt) {
-        profiles[pubkey] = profile;
-      }
-    }
-    if (locked && Object.keys(profiles).length > 0) {
-      await upstashSet(
-        UPSTASH_KEYS.soldierProfiles,
-        { fetchedAt: Date.now(), profiles },
-        UPSTASH_TTL.durable,
-      );
-    }
-    return profiles;
-  } catch {
-    return fresh;
-  } finally {
-    if (locked) await upstashReleaseLock(UPSTASH_KEYS.soldierProfilesLock);
-  }
 }
 
 /** Rescan the soldiers' kind:0 profiles and write them through to Upstash. */
@@ -206,7 +203,7 @@ export async function getCachedSoldierProfiles(
   "use cache";
   cacheLife("nostr");
   cacheTag(NOSTR_SOLDIERS_RANKING_TAG);
-  const stored = await upstashGet<StoredSoldierProfiles>(
+  const stored = await upstashGet<StoredProfiles>(
     UPSTASH_KEYS.soldierProfiles,
   );
   if (stored && Date.now() - stored.fetchedAt < SOLDIER_PROFILES_FRESH_MS) {

@@ -33,7 +33,6 @@ export const UPSTASH_KEYS = {
   submissionsSnapshot: "nostr:snapshot:v1",
   soldiersRanking: "nostr:ranking:v1",
   soldierProfiles: "nostr:soldier-profiles:v1",
-  soldierProfilesLock: "nostr:soldier-profiles:lock",
   projectById: (projectId: string) => `nostr:project:${projectId}:v1`,
   /**
    * Durable per-project copy for *registered* projects. Unlike `projectById`
@@ -241,25 +240,17 @@ export async function upstashReadThrough<T>(
  * Best-effort: any error (or unconfigured cache) reads as a miss.
  */
 export async function upstashGet<T>(key: string): Promise<T | null> {
+  const redis = getRedis();
+  if (!redis) return null;
   try {
-    return await upstashGetOrThrow<T>(key);
+    const hit = await withDeadline(
+      redis.get<T>(namespacedKey(key)),
+      READ_TIMEOUT_MS,
+    );
+    return hit ?? null;
   } catch {
     return null;
   }
-}
-
-/**
- * Like {@link upstashGet} but a failed read throws, so a read-modify-write can
- * tell "nothing stored" from "couldn't read it" and not overwrite the latter.
- */
-export async function upstashGetOrThrow<T>(key: string): Promise<T | null> {
-  const redis = getRedis();
-  if (!redis) return null;
-  const hit = await withDeadline(
-    redis.get<T>(namespacedKey(key)),
-    READ_TIMEOUT_MS,
-  );
-  return hit ?? null;
 }
 
 /**
@@ -293,13 +284,11 @@ export async function upstashSet<T>(
  * Upstash there is no cross-instance contention to guard (single-process dev /
  * self-host), and a cache hiccup must never block a legitimate write. So this
  * narrows the race window; the fresh-read-before-sign remains the correctness
- * backstop. Callers with no such backstop pass `onError: false` to treat a
- * failed request as "not acquired".
+ * backstop.
  */
 export async function upstashAcquireLock(
   key: string,
   ttlSeconds: number,
-  onError = true,
 ): Promise<boolean> {
   const redis = getRedis();
   if (!redis) return true;
@@ -310,7 +299,7 @@ export async function upstashAcquireLock(
     );
     return res === "OK";
   } catch {
-    return onError;
+    return true;
   }
 }
 
@@ -328,4 +317,23 @@ export async function upstashDelete(...keys: string[]): Promise<void> {
   } catch {
     /* best-effort */
   }
+}
+
+/**
+ * Run a Lua script atomically against one key. For read-modify-write that must
+ * not lose a race: a call that outlives the deadline still lands later, but as a
+ * whole, against whatever is stored by then. Throws on failure; `null` when
+ * unconfigured.
+ */
+export async function upstashEval<T>(
+  script: string,
+  key: string,
+  args: string[],
+): Promise<T | null> {
+  const redis = getRedis();
+  if (!redis) return null;
+  return withDeadline(
+    redis.eval<string[], T>(script, [namespacedKey(key)], args),
+    WRITE_TIMEOUT_MS,
+  );
 }
