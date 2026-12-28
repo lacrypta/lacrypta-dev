@@ -236,10 +236,12 @@ async function rawFetchAllProjects(
  * answer it near-instantly — this makes resolving a known project id
  * deterministic instead of dependent on the broad scan landing every event.
  *
- * Resolves on the FIRST valid (parseable, non-archived) event so SSR paints
- * as soon as any relay answers — displaying something beats waiting for a
- * possibly-newer replica, and the browser reconciles to the newest event
- * after paint. The hard timeout only bounds the not-found case.
+ * Relays disagree: one may still hold an active version whose archive only
+ * reached the others. So no event wins on arrival — the lookup waits until
+ * every relay answered or failed (`oneose`), bounded by the hard timeout, and
+ * the newest version *per author* decides, archives included. Per author because
+ * a `#d` is not owner-exclusive: a stranger's archive must never hide someone
+ * else's project.
  */
 export async function rawFetchProjectByDTag(
   projectId: string,
@@ -263,7 +265,7 @@ export async function rawFetchProjectByDTag(
         authors: [author],
       }
     : { kinds: [PROJECT_KIND], "#d": [dTag], "#t": [PROJECT_TAG] };
-  let best: CachedNostrProject | null = null;
+  const newestByAuthor = new Map<string, CachedNostrProject>();
 
   await new Promise<void>((resolve) => {
     let settled = false;
@@ -287,20 +289,18 @@ export async function rawFetchProjectByDTag(
       {
         onevent(ev: IncomingEvent) {
           const parsed = parseEvent(ev);
-          // Ignore unparseable/archived events (never let a malformed first
-          // responder mask a valid one) — keep listening until a valid event
-          // or the timeout. Defense in depth: also drop an event whose pubkey
+          // Skip unparseable events (never let a malformed first responder mask
+          // a valid one). Defense in depth: also drop an event whose pubkey
           // doesn't match a requested author (relays should honor the filter).
-          if (!parsed || parsed.status === "archived") return;
+          if (!parsed) return;
           if (author && parsed.author !== author) return;
-          if (!best || parsed.eventCreatedAt > best.eventCreatedAt) {
-            best = parsed;
+          const prev = newestByAuthor.get(parsed.author);
+          if (!prev || parsed.eventCreatedAt > prev.eventCreatedAt) {
+            newestByAuthor.set(parsed.author, parsed);
           }
-          finish();
         },
-        oneose() {
-          /* timeout-driven; keep collecting until the deadline */
-        },
+        // Fires once every relay answered or failed: nothing left to wait for.
+        oneose: finish,
       },
     );
   });
@@ -311,7 +311,11 @@ export async function rawFetchProjectByDTag(
     /* noop */
   }
 
-  return best;
+  return (
+    [...newestByAuthor.values()]
+      .filter((p) => p.status !== "archived")
+      .sort((a, b) => b.eventCreatedAt - a.eventCreatedAt)[0] ?? null
+  );
 }
 
 /**
