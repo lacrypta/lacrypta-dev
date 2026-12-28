@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { connect } from "node:net";
 import test from "node:test";
-import { keepLastProfile, storeSoldierProfiles } from "../lib/nostrProfileCache";
+import { getCachedProfile, setCachedProfile } from "../lib/nostrProfile";
+import {
+  keepLastProfile,
+  newestProfiles,
+  storeSoldierProfiles,
+} from "../lib/nostrProfileCache";
 import {
   computeRanking,
   withKnownPubkeys,
@@ -49,6 +54,45 @@ test("a published snapshot from before the alias entry gets the pubkey", () => {
   assert.deepEqual([s!.pubkey, s!.slug, s!.score], [current.pubkey, current.slug, 99]);
   // Never hand one pubkey to two soldiers.
   assert.equal(withKnownPubkeys([current, old])[1], old);
+});
+
+test("an older profile never replaces a newer one outside Redis either", () => {
+  const p = (pubkey: string, eventCreatedAt: number) => ({ pubkey, eventCreatedAt });
+  assert.deepEqual(
+    newestProfiles(
+      { a: p("a", 30), b: p("b", 10), c: p("c", 10) },
+      { a: p("a", 20), b: p("b", 20), d: p("d", 1) },
+    ),
+    { a: p("a", 30), b: p("b", 20), c: p("c", 10), d: p("d", 1) },
+  );
+  assert.deepEqual(newestProfiles(undefined, {}), {});
+
+  const items = new Map<string, string>();
+  const g = globalThis as { window?: unknown };
+  g.window = {
+    localStorage: {
+      getItem: (k: string) => items.get(k) ?? null,
+      setItem: (k: string, v: string) => items.set(k, v),
+    },
+    dispatchEvent: () => true,
+  };
+  try {
+    const entry = (name: string, eventCreatedAt: number, fetchedAt: number) => ({
+      pubkey: "a",
+      profile: { name },
+      eventCreatedAt,
+      fetchedAt,
+      relaysUsed: [],
+    });
+    setCachedProfile(entry("recién publicado", 30, 1));
+    const shown = setCachedProfile(entry("copia vieja", 20, 2));
+    assert.deepEqual(shown, entry("recién publicado", 30, 2));
+    assert.deepEqual(getCachedProfile("a"), shown);
+    setCachedProfile(entry("más nuevo", 40, 3));
+    assert.equal(getCachedProfile("a")?.profile.name, "más nuevo");
+  } finally {
+    delete g.window;
+  }
 });
 
 /** One command against a real Redis. Only the reply types used here. */

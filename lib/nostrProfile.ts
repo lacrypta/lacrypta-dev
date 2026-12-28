@@ -44,8 +44,18 @@ export function getCachedProfile(pubkey: string): CachedProfile | null {
   }
 }
 
-function setCachedProfile(cached: CachedProfile) {
-  if (typeof window === "undefined") return;
+/**
+ * Store a fetched profile and return the one to show. An older event (the server
+ * copy can lag a day behind a profile just published here) never replaces a
+ * newer one; it only counts as a refresh.
+ */
+export function setCachedProfile(fetched: CachedProfile): CachedProfile {
+  if (typeof window === "undefined") return fetched;
+  const existing = getCachedProfile(fetched.pubkey);
+  const cached =
+    existing && existing.eventCreatedAt > fetched.eventCreatedAt
+      ? { ...existing, fetchedAt: fetched.fetchedAt }
+      : fetched;
   try {
     window.localStorage.setItem(
       CACHE_PREFIX + cached.pubkey,
@@ -57,6 +67,7 @@ function setCachedProfile(cached: CachedProfile) {
   } catch {
     /* quota */
   }
+  return cached;
 }
 
 export async function fetchNostrProfile(
@@ -108,8 +119,7 @@ export async function fetchNostrProfile(
       eventCreatedAt: latest.created_at,
       relaysUsed: relays,
     };
-    setCachedProfile(cached);
-    return cached;
+    return setCachedProfile(cached);
   } catch {
     return null;
   }
@@ -153,8 +163,7 @@ async function fetchCachedNostrProfileFromServer(
     eventCreatedAt: profile.eventCreatedAt,
     relaysUsed: DEFAULT_PROFILE_RELAYS,
   };
-  setCachedProfile(cached);
-  return cached;
+  return setCachedProfile(cached);
 }
 
 /* ─────────────────────────── publish (kind:0) ─────────────────────────── */

@@ -142,6 +142,20 @@ async function mergeStoredProfiles(
   return merged ?? fresh;
 }
 
+/** Same rule as the script, for when Redis couldn't run it. */
+export function newestProfiles(
+  stored: CachedNostrProfiles | undefined,
+  fresh: CachedNostrProfiles,
+): CachedNostrProfiles {
+  const out = { ...stored };
+  for (const [pubkey, profile] of Object.entries(fresh)) {
+    if (!(out[pubkey]?.eventCreatedAt > profile.eventCreatedAt)) {
+      out[pubkey] = profile;
+    }
+  }
+  return out;
+}
+
 /** The scanned profile, or the last one we ever saw if the scan missed it. */
 export async function keepLastProfile(
   pubkey: string,
@@ -209,7 +223,7 @@ export async function getCachedSoldierProfiles(
   if (stored && Date.now() - stored.fetchedAt < SOLDIER_PROFILES_FRESH_MS) {
     return stored.profiles;
   }
-  // Spread over what we just read: if Redis fails mid-refresh the result is only
+  // Merged with what we just read: if Redis fails mid-refresh the result is only
   // what this scan found.
-  return { ...stored?.profiles, ...(await refreshSoldierProfiles(pubkeys)) };
+  return newestProfiles(stored?.profiles, await refreshSoldierProfiles(pubkeys));
 }
