@@ -142,7 +142,11 @@ const SOLDIER_PROFILES_FRESH_MS = 10 * 60 * 1000;
 export async function storeSoldierProfiles(
   fresh: CachedNostrProfiles,
 ): Promise<CachedNostrProfiles> {
-  const locked = await upstashAcquireLock(UPSTASH_KEYS.soldierProfilesLock, 30);
+  const locked = await upstashAcquireLock(
+    UPSTASH_KEYS.soldierProfilesLock,
+    30,
+    false,
+  );
   try {
     const stored = await upstashGetOrThrow<StoredSoldierProfiles>(
       UPSTASH_KEYS.soldierProfiles,

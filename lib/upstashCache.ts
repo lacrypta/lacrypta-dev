@@ -286,11 +286,13 @@ export async function upstashSet<T>(
  * Upstash there is no cross-instance contention to guard (single-process dev /
  * self-host), and a cache hiccup must never block a legitimate write. So this
  * narrows the race window; the fresh-read-before-sign remains the correctness
- * backstop.
+ * backstop. Callers with no such backstop pass `onError: false` to treat a
+ * failed request as "not acquired".
  */
 export async function upstashAcquireLock(
   key: string,
   ttlSeconds: number,
+  onError = true,
 ): Promise<boolean> {
   const redis = getRedis();
   if (!redis) return true;
@@ -301,7 +303,7 @@ export async function upstashAcquireLock(
     );
     return res === "OK";
   } catch {
-    return true;
+    return onError;
   }
 }
 

@@ -55,12 +55,14 @@ test("a stored profile survives failed reads and overlapping older scans", async
   delete process.env.UPSTASH_CACHE_DISABLED;
   const db = new Map<string, string>();
   let failReads = false;
+  let failLocks = false;
   const run = ([cmd, key, value, ...opts]: string[]) => {
     if (cmd!.toLowerCase() === "get") {
       if (failReads) return { error: "boom" };
       return { result: db.get(key!) ?? null };
     }
     if (cmd!.toLowerCase() === "del") return { result: Number(db.delete(key!)) };
+    if (failLocks && key!.endsWith(":lock")) return { error: "boom" };
     if (opts.some((o) => String(o).toLowerCase() === "nx") && db.has(key!))
       return { result: null };
     db.set(key!, value!);
@@ -92,6 +94,13 @@ test("a stored profile survives failed reads and overlapping older scans", async
     await storeSoldierProfiles(at("a", 40));
     failReads = false;
     assert.deepEqual(Object.keys(stored()).sort(), ["a", "b"]);
+
+    // Lock request fails, profile reads and writes still work: don't write.
+    failLocks = true;
+    const merged = await storeSoldierProfiles(at("a", 50));
+    failLocks = false;
+    assert.equal(merged.a!.eventCreatedAt, 50);
+    assert.equal(stored().a.eventCreatedAt, 30);
     assert.ok(![...db.keys()].some((k) => k.endsWith(":lock")));
   } finally {
     globalThis.fetch = realFetch;
